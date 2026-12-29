@@ -11,6 +11,8 @@ from schemas.prompt import Prompt
 from config.utils import is_valid_api_key
 from utils import FILE_HANDLERS
 from embeddings.index_files import Genie
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
 from loaders.website_loader import extract_text_from_website
 from sqlalchemy.exc import DatabaseError
 import os
@@ -98,6 +100,42 @@ def add_config(config: Config):
     return config
 
 
+def get_indexed_filenames(embeddings_model: str) -> set:
+    if not os.path.exists("./qdrant_data"):
+        return set()
+    qu = QdrantClient(path="./qdrant_data")
+    try:
+        qu.get_collection(collection_name="aixplora")
+    except ValueError:
+        return set()
+    filenames = set()
+    offset = None
+    while True:
+        points, offset = qu.scroll(
+            collection_name="aixplora",
+            limit=256,
+            offset=offset,
+            with_payload=True,
+            with_vectors=False,
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="metadata.embeddings_model",
+                        match=models.MatchValue(value=embeddings_model),
+                    )
+                ]
+            ),
+        )
+        for point in points:
+            metadata = (point.payload or {}).get("metadata") or {}
+            filename = metadata.get("filename")
+            if filename:
+                filenames.add(filename)
+        if offset is None:
+            break
+    return filenames
+
+
 @app.get("/files/")
 def get_files(request: Request):
     apikey = request.headers.get("apikey", False)
@@ -114,9 +152,15 @@ def get_files(request: Request):
     try:
         db = Database().get_session()
         files = db.execute(text("SELECT * FROM files")).fetchall()
+        config = db.execute(text("SELECT embeddings_model FROM config ORDER BY id DESC LIMIT 1")).first()
+        indexed_filenames = None
+        if config is not None:
+            indexed_filenames = get_indexed_filenames(config[0])
         res = []
         if files is not None:
             for file in files:
+                if indexed_filenames is not None and file[1] not in indexed_filenames:
+                    continue
                 res.append({"name": file[1], "type": file[2], "size": file[3]})
         else:
             return {"error": "No files found."}
